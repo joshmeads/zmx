@@ -302,6 +302,108 @@ fn parseDecimal(buf: []const u8, pos: *usize) ?u32 {
     return value;
 }
 
+/// Static key-name table used by `appendKey`. Case-sensitive to match tmux.
+const named_keys = [_]struct { name: []const u8, bytes: []const u8 }{
+    .{ .name = "Enter", .bytes = "\r" },
+    .{ .name = "Return", .bytes = "\r" },
+    .{ .name = "Tab", .bytes = "\t" },
+    .{ .name = "BTab", .bytes = "\x1b[Z" },
+    .{ .name = "Escape", .bytes = "\x1b" },
+    .{ .name = "Esc", .bytes = "\x1b" },
+    .{ .name = "Space", .bytes = " " },
+    .{ .name = "BSpace", .bytes = "\x7f" },
+    .{ .name = "Backspace", .bytes = "\x7f" },
+    .{ .name = "Up", .bytes = "\x1b[A" },
+    .{ .name = "Down", .bytes = "\x1b[B" },
+    .{ .name = "Right", .bytes = "\x1b[C" },
+    .{ .name = "Left", .bytes = "\x1b[D" },
+    .{ .name = "Home", .bytes = "\x1b[H" },
+    .{ .name = "End", .bytes = "\x1b[F" },
+    .{ .name = "PageUp", .bytes = "\x1b[5~" },
+    .{ .name = "PPage", .bytes = "\x1b[5~" },
+    .{ .name = "PageDown", .bytes = "\x1b[6~" },
+    .{ .name = "NPage", .bytes = "\x1b[6~" },
+    .{ .name = "IC", .bytes = "\x1b[2~" },
+    .{ .name = "DC", .bytes = "\x1b[3~" },
+};
+
+/// Look up a bare key name (no modifier prefix). Returns null if unknown.
+pub fn lookupKeyName(name: []const u8) ?[]const u8 {
+    for (named_keys) |k| {
+        if (std.mem.eql(u8, k.name, name)) return k.bytes;
+    }
+    return null;
+}
+
+pub const AppendKeyError = error{
+    InvalidHex,
+    InvalidModifier,
+    OutOfMemory,
+};
+
+/// Decode one `send-keys` positional arg and append its bytes to `out`.
+///
+/// - `hex == true`: parse `arg` as hex pairs (spaces tolerated).
+/// - `literal == true`: emit `arg` as-is.
+/// - otherwise: try named-key lookup (`Enter`, `Up`, `C-c`, `M-x`, …); if no
+///   name matches, emit `arg` as literal UTF-8 (tmux fallback behavior).
+pub fn appendKey(
+    alloc: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    arg: []const u8,
+    hex: bool,
+    literal: bool,
+) AppendKeyError!void {
+    if (hex) {
+        // strip whitespace
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(alloc);
+        for (arg) |c| {
+            if (c == ' ' or c == '\t') continue;
+            try buf.append(alloc, c);
+        }
+        if (buf.items.len == 0) return;
+        if (buf.items.len % 2 != 0) return error.InvalidHex;
+        const dst = try alloc.alloc(u8, buf.items.len / 2);
+        defer alloc.free(dst);
+        const decoded = std.fmt.hexToBytes(dst, buf.items) catch return error.InvalidHex;
+        try out.appendSlice(alloc, decoded);
+        return;
+    }
+    if (literal) {
+        try out.appendSlice(alloc, arg);
+        return;
+    }
+
+    // C-<x>: ctrl-modifier
+    if (arg.len >= 3 and arg[0] == 'C' and arg[1] == '-') {
+        const rest = arg[2..];
+        if (rest.len == 1) {
+            const c = rest[0];
+            if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')) {
+                try out.append(alloc, c & 0x1f);
+                return;
+            }
+        }
+        return error.InvalidModifier;
+    }
+
+    // M-<x>: meta-modifier → ESC then recurse on rest
+    if (arg.len >= 3 and arg[0] == 'M' and arg[1] == '-') {
+        try out.append(alloc, 0x1b);
+        try appendKey(alloc, out, arg[2..], false, false);
+        return;
+    }
+
+    if (lookupKeyName(arg)) |bytes| {
+        try out.appendSlice(alloc, bytes);
+        return;
+    }
+
+    // Unknown name → literal UTF-8 (matches tmux fallback).
+    try out.appendSlice(alloc, arg);
+}
+
 /// Detect if the payload contains user input that should be printed to the screen or
 /// is a key combination like up-arrow, backspace, enter, ctrl+f, etc.
 pub fn isUserInput(payload: []const u8) bool {
@@ -1277,4 +1379,109 @@ test "isUserInput: bracketed paste included" {
     try testing.expect(isUserInput("\x1b[201~")); // paste end
     // Content between start/end is also user input
     try testing.expect(isUserInput("\x1b[200~hello\x1b[201~"));
+}
+
+test "appendKey: literal text" {
+    const alloc = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try appendKey(alloc, &out, "hello", false, false);
+    try testing.expectEqualSlices(u8, "hello", out.items);
+}
+
+test "appendKey: named keys" {
+    const alloc = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try appendKey(alloc, &out, "Enter", false, false);
+    try testing.expectEqualSlices(u8, "\r", out.items);
+
+    out.clearRetainingCapacity();
+    try appendKey(alloc, &out, "Up", false, false);
+    try testing.expectEqualSlices(u8, "\x1b[A", out.items);
+
+    out.clearRetainingCapacity();
+    try appendKey(alloc, &out, "Escape", false, false);
+    try testing.expectEqualSlices(u8, "\x1b", out.items);
+
+    out.clearRetainingCapacity();
+    try appendKey(alloc, &out, "BSpace", false, false);
+    try testing.expectEqualSlices(u8, "\x7f", out.items);
+}
+
+test "appendKey: ctrl modifier" {
+    const alloc = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try appendKey(alloc, &out, "C-c", false, false);
+    try testing.expectEqualSlices(u8, "\x03", out.items);
+
+    out.clearRetainingCapacity();
+    try appendKey(alloc, &out, "C-A", false, false);
+    try testing.expectEqualSlices(u8, "\x01", out.items);
+
+    out.clearRetainingCapacity();
+    try appendKey(alloc, &out, "C-z", false, false);
+    try testing.expectEqualSlices(u8, "\x1a", out.items);
+}
+
+test "appendKey: ctrl modifier rejects non-letter" {
+    const alloc = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try testing.expectError(error.InvalidModifier, appendKey(alloc, &out, "C-1", false, false));
+}
+
+test "appendKey: meta modifier" {
+    const alloc = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try appendKey(alloc, &out, "M-x", false, false);
+    try testing.expectEqualSlices(u8, "\x1bx", out.items);
+
+    out.clearRetainingCapacity();
+    try appendKey(alloc, &out, "M-Enter", false, false);
+    try testing.expectEqualSlices(u8, "\x1b\r", out.items);
+}
+
+test "appendKey: hex mode" {
+    const alloc = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try appendKey(alloc, &out, "1b5b41", true, false);
+    try testing.expectEqualSlices(u8, "\x1b[A", out.items);
+
+    out.clearRetainingCapacity();
+    try appendKey(alloc, &out, "1b 5b 41", true, false);
+    try testing.expectEqualSlices(u8, "\x1b[A", out.items);
+}
+
+test "appendKey: hex mode rejects odd length" {
+    const alloc = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try testing.expectError(error.InvalidHex, appendKey(alloc, &out, "1b5", true, false));
+}
+
+test "appendKey: hex mode rejects invalid chars" {
+    const alloc = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try testing.expectError(error.InvalidHex, appendKey(alloc, &out, "zz", true, false));
+}
+
+test "appendKey: literal flag bypasses name lookup" {
+    const alloc = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try appendKey(alloc, &out, "Enter", false, true);
+    try testing.expectEqualSlices(u8, "Enter", out.items);
+}
+
+test "appendKey: unknown name falls back to literal" {
+    const alloc = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try appendKey(alloc, &out, "xyzzy", false, false);
+    try testing.expectEqualSlices(u8, "xyzzy", out.items);
 }

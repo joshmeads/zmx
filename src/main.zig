@@ -166,6 +166,53 @@ pub fn main() !void {
         };
         std.log.info("socket path={s}", .{daemon.socket_path});
         return run(&daemon, cmd_args_raw.items);
+    } else if (std.mem.eql(u8, cmd, "send-keys") or std.mem.eql(u8, cmd, "sk")) {
+        // Tmux-compatible:  zmx send-keys <session> [-l] [-H] <key>...
+        var hex = false;
+        var literal = false;
+        var session_name: ?[]const u8 = null;
+        var keys: std.ArrayList([]const u8) = .empty;
+        defer keys.deinit(alloc);
+        while (args.next()) |arg| {
+            if (std.mem.eql(u8, arg, "-H") or std.mem.eql(u8, arg, "--hex")) {
+                hex = true;
+            } else if (std.mem.eql(u8, arg, "-l") or std.mem.eql(u8, arg, "--literal")) {
+                literal = true;
+            } else if (session_name == null) {
+                session_name = arg;
+            } else {
+                try keys.append(alloc, arg);
+            }
+        }
+        if (session_name == null or keys.items.len == 0) {
+            var stderr_buf: [1024]u8 = undefined;
+            var w = std.fs.File.stderr().writer(&stderr_buf);
+            w.interface.print(
+                "usage: zmx send-keys <session> [-l] [-H] <key>...\n",
+                .{},
+            ) catch {};
+            w.interface.flush() catch {};
+            return error.SessionNameRequired;
+        }
+
+        const sesh = try socket.getSeshName(alloc, session_name.?);
+        defer alloc.free(sesh);
+
+        var payload: std.ArrayList(u8) = .empty;
+        defer payload.deinit(alloc);
+        for (keys.items) |key_arg| {
+            util.appendKey(alloc, &payload, key_arg, hex, literal) catch |err| {
+                var stderr_buf: [1024]u8 = undefined;
+                var w = std.fs.File.stderr().writer(&stderr_buf);
+                w.interface.print(
+                    "error: invalid key \"{s}\" ({s})\n",
+                    .{ key_arg, @errorName(err) },
+                ) catch {};
+                w.interface.flush() catch {};
+                return err;
+            };
+        }
+        return sendKeys(&cfg, sesh, payload.items);
     } else if (std.mem.eql(u8, cmd, "kill") or std.mem.eql(u8, cmd, "k")) {
         var stderr_buffer: [1024]u8 = undefined;
         var stderr_writer = std.fs.File.stderr().writer(&stderr_buffer);
@@ -420,6 +467,17 @@ const Daemon = struct {
 
     pub fn closeClient(self: *Daemon, client: *Client, i: usize, shutdown_on_last: bool) bool {
         const fd = client.socket_fd;
+        // Clear leadership on any disconnect (not just explicit .Detach).
+        // Hard drops (SSH loss, TCP reset) never send .Detach; without this,
+        // leader_client_fd would stay pinned to a dead fd and block the
+        // primary from reclaiming leadership on reconnect.
+        if (self.leader_client_fd == fd) {
+            std.log.info(
+                "unsetting leader on close session={s} fd={d}",
+                .{ self.session_name, fd },
+            );
+            self.leader_client_fd = null;
+        }
         client.deinit();
         self.alloc.destroy(client);
         _ = self.clients.orderedRemove(i);
@@ -642,18 +700,16 @@ const Daemon = struct {
     }
 
     pub fn handleInput(self: *Daemon, client: *Client, payload: []const u8) !void {
+        _ = client; // unused: all clients may type; leadership is set by .Init only.
         std.log.debug("buffering pty input data={x}", .{payload});
-        // client is leader, send entire payload (ansi escape codes + text)
-        if (self.leader_client_fd == client.socket_fd) {
-            self.queuePtyInput(payload);
-            return;
-        }
+        self.queuePtyInput(payload);
+    }
 
-        // check if leader needs to be updated by detecting any user input
-        if (util.isUserInput(payload)) {
-            try self.setLeader(client);
-            self.queuePtyInput(payload);
-        }
+    /// Injects bytes into the PTY without a visual client. Used by the
+    /// `zmx send-keys` CLI. Fire-and-forget: no ack, no leader change, no
+    /// resize side-effects.
+    pub fn handleSendKeys(self: *Daemon, payload: []const u8) void {
+        self.queuePtyInput(payload);
     }
 
     pub fn handleSwitch(self: *Daemon, session_name: []const u8) !void {
@@ -742,10 +798,12 @@ const Daemon = struct {
         payload: []const u8,
     ) !void {
         if (payload.len != @sizeOf(ipc.Resize)) return;
-        if (self.leader_client_fd == null) {
-            try self.setLeader(client);
-        }
-        // only leader can resize
+        // Only the leader (the primary, established by the most recent .Init
+        // while no leader existed) can resize the PTY. A non-leader sending
+        // .Resize (e.g. secondary's terminal was resized) is ignored -- we
+        // do NOT promote it to leader, otherwise the primary's viewport
+        // could be silently stolen. The primary reclaims leadership on its
+        // next .Init (attach).
         if (self.leader_client_fd != client.socket_fd) return;
 
         const resize = std.mem.bytesToValue(ipc.Resize, payload);
@@ -922,6 +980,7 @@ fn help() !void {
         \\Commands:
         \\  [a]ttach <name> [command...]   Attach to session, creating session if needed
         \\  [r]un <name> [command...]      Send command without attaching, creating session if needed
+        \\  [sk] send-keys <name> <key>... Inject keys into a session's PTY (tmux-style; -l literal, -H hex)
         \\  [d]etach                       Detach all clients from current session (ctrl+\ for current client)
         \\  [l]ist [--short]               List active sessions
         \\  [k]ill <name>... [--force]     Kill a session and all attached clients
@@ -1174,6 +1233,50 @@ fn kill(cfg: *Cfg, session_name: []const u8, force: bool) !void {
     var w = std.fs.File.stdout().writer(&buf);
     try w.interface.print("killed session {s}\n", .{session_name});
     try w.interface.flush();
+}
+
+/// Open a socket to `session_name` and send one `.SendKeys` message with
+/// `payload`. Fire-and-forget: no response is read.
+fn sendKeys(cfg: *Cfg, session_name: []const u8, payload: []const u8) !void {
+    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const alloc = gpa.allocator();
+
+    const socket_path = socket.getSocketPath(alloc, cfg.socket_dir, session_name) catch |err| switch (err) {
+        error.NameTooLong => return socket.printSessionNameTooLong(session_name, cfg.socket_dir),
+        error.OutOfMemory => return err,
+    };
+    defer alloc.free(socket_path);
+
+    var dir = try std.fs.openDirAbsolute(cfg.socket_dir, .{});
+    defer dir.close();
+
+    const exists = try socket.sessionExists(dir, session_name);
+    if (!exists) {
+        var buf: [4096]u8 = undefined;
+        var w = std.fs.File.stderr().writer(&buf);
+        w.interface.print("error: session \"{s}\" does not exist\n", .{session_name}) catch {};
+        w.interface.flush() catch {};
+        return error.SessionNotFound;
+    }
+
+    const fd = socket.sessionConnect(socket_path) catch |err| switch (err) {
+        error.ConnectionRefused => {
+            socket.cleanupStaleSocket(dir, session_name);
+            var buf: [4096]u8 = undefined;
+            var w = std.fs.File.stderr().writer(&buf);
+            w.interface.print("error: session \"{s}\" is not responding\n", .{session_name}) catch {};
+            w.interface.flush() catch {};
+            return error.SessionNotFound;
+        },
+        else => return err,
+    };
+    defer posix.close(fd);
+
+    ipc.send(fd, .SendKeys, payload) catch |err| switch (err) {
+        error.BrokenPipe, error.ConnectionResetByPeer => return,
+        else => return err,
+    };
 }
 
 fn history(cfg: *Cfg, session_name: []const u8, format: util.HistoryFormat) !void {
@@ -1901,6 +2004,7 @@ fn daemonLoop(daemon: *Daemon, server_sock_fd: i32, pty_fd: i32) !void {
                         .Info => try daemon.handleInfo(client),
                         .History => try daemon.handleHistory(client, &term, msg.payload),
                         .Run => try daemon.handleRun(client, msg.payload),
+                        .SendKeys => daemon.handleSendKeys(msg.payload),
                         .Output, .Ack => {},
                         _ => std.log.warn(
                             "ignoring unknown IPC tag={d}",

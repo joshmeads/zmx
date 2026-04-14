@@ -700,9 +700,18 @@ const Daemon = struct {
     }
 
     pub fn handleInput(self: *Daemon, client: *Client, payload: []const u8) !void {
-        _ = client; // unused: all clients may type; leadership is set by .Init only.
         std.log.debug("buffering pty input data={x}", .{payload});
-        self.queuePtyInput(payload);
+        // client is leader, send entire payload (ansi escape codes + text)
+        if (self.leader_client_fd == client.socket_fd) {
+            self.queuePtyInput(payload);
+            return;
+        }
+
+        // check if leader needs to be updated by detecting any user input
+        if (util.isUserInput(payload)) {
+            try self.setLeader(client);
+            self.queuePtyInput(payload);
+        }
     }
 
     /// Injects bytes into the PTY without a visual client. Used by the
@@ -798,12 +807,10 @@ const Daemon = struct {
         payload: []const u8,
     ) !void {
         if (payload.len != @sizeOf(ipc.Resize)) return;
-        // Only the leader (the primary, established by the most recent .Init
-        // while no leader existed) can resize the PTY. A non-leader sending
-        // .Resize (e.g. secondary's terminal was resized) is ignored -- we
-        // do NOT promote it to leader, otherwise the primary's viewport
-        // could be silently stolen. The primary reclaims leadership on its
-        // next .Init (attach).
+        if (self.leader_client_fd == null) {
+            try self.setLeader(client);
+        }
+        // only leader can resize
         if (self.leader_client_fd != client.socket_fd) return;
 
         const resize = std.mem.bytesToValue(ipc.Resize, payload);
